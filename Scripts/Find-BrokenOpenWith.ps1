@@ -11,14 +11,27 @@ Scanned (each hive separately, so RegistryPath shows where to delete):
   HK{CU,LM}\Software\Classes\Applications\<exe>
   HK{CU,LM}\Software\Classes\<.ext>\OpenWithProgids   (value names = ProgIDs)
   HK{CU,LM}\Software\Classes\<.ext>\OpenWithList      (subkey names = exe names)
-  HKCU\...\Explorer\FileExts\<.ext>\OpenWithProgids, OpenWithList (a,b,c... = exe names)
+  HKCU\...\Explorer\FileExts\<.ext>\OpenWithProgids
+  HKCU\...\Explorer\FileExts\<.ext>\OpenWithList  (a,b,c... = exe name, ProgID or packaged-app AUMID)
   HKCU\...\Explorer\FileExts\<.ext>\UserChoice, UserChoiceLatest\ProgId
 
 ProgIDs themselves are resolved through the merged HKCR view, since that is
 what Explorer uses.
 
+Status values:
+  MissingFile     command points at a path that doesn't exist
+  Unresolved      bare exe name not found via Applications, App Paths or PATH
+  ProgIdMissing   ProgID key doesn't exist
+  ClsidMissing    DelegateExecute COM class not registered
+  PackageMissing  packaged app (AUMID) not installed for this user
+  NoCommand       ProgID/Application has no runnable verb
+  Malformed       OpenWithList value that isn't an exe, ProgID or AUMID
+
 .PARAMETER IncludeOk
 Also emit entries that resolved, or that could not be verified.
+
+.PARAMETER IncludeHidden
+Also emit Applications\<exe> keys marked NoOpenWith (never shown in Open With).
 
 .EXAMPLE
 ./Find-BrokenOpenWith.ps1 | Format-Table Status, Extension, Entry, Target -AutoSize
@@ -27,7 +40,7 @@ Also emit entries that resolved, or that could not be verified.
 ./Find-BrokenOpenWith.ps1 | Export-Csv broken-openwith.csv -NoTypeInformation
 #>
 [CmdletBinding()]
-param([switch]$IncludeOk)
+param([switch]$IncludeOk, [switch]$IncludeHidden)
 
 Set-StrictMode -Version Latest
 
@@ -56,6 +69,7 @@ function Test-File([string]$Path) {
 
 # ShellExecute resolves bare exe names via App Paths, then the search path.
 function Resolve-BareExe([string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $null }
     foreach ($root in $Hives.Values) {
         $p = Get-RegValue $root "Software\Microsoft\Windows\CurrentVersion\App Paths\$Name"
         if ($p) {
@@ -84,30 +98,40 @@ function Resolve-CommandLine([string]$CommandLine) {
         $parts = $cl -split ' '
         $exe = $parts[0]
         $rest = ($parts | Select-Object -Skip 1) -join ' '
-        for ($i = 1; $i -le $parts.Count; $i++) {
+        $found = $false
+        for ($i = 1; $i -le $parts.Count -and -not $found; $i++) {
             $candidate = $parts[0..($i - 1)] -join ' '
             foreach ($c in $candidate, "$candidate.exe") {
                 if (Test-File $c) {
                     $exe = $c
                     $rest = ($parts | Select-Object -Skip $i) -join ' '
-                    $i = $parts.Count + 1
+                    $found = $true
                     break
                 }
             }
         }
+        # No prefix exists, so the exe/argument boundary is unknown; report the
+        # whole command rather than a misleading first token like "C:\Program".
+        if (-not $found -and $exe -match '[\\/]') { return New-Resolution 'MissingFile' $cl }
     }
 
     # "%1" as the program means the file runs itself (exefile, batfile, ...).
     if ($exe -match '^%[1lL]$') { return New-Resolution 'OK' '(self)' }
 
-    $resolved = if ($exe -match '[\\/]') { if (Test-File $exe) { $exe } } else { Resolve-BareExe $exe }
-    if (-not $resolved) { return New-Resolution 'MissingTarget' $exe }
+    if ($exe -match '[\\/]') {
+        if (-not (Test-File $exe)) { return New-Resolution 'MissingFile' $exe }
+        $resolved = $exe
+    }
+    else {
+        $resolved = Resolve-BareExe $exe
+        if (-not $resolved) { return New-Resolution 'Unresolved' $exe }
+    }
 
     # For rundll32 the real target is the DLL argument, not rundll32 itself.
     if ((Split-Path $resolved -Leaf) -eq 'rundll32.exe' -and $rest) {
         $dll = ($rest -split ',')[0].Trim().Trim('"')
         if (-not [IO.Path]::IsPathRooted($dll)) { $dll = Join-Path $System32 $dll }
-        if (-not (Test-File $dll)) { return New-Resolution 'MissingTarget' $dll }
+        if (-not (Test-File $dll)) { return New-Resolution 'MissingFile' $dll }
         return New-Resolution 'OK' $dll
     }
     New-Resolution 'OK' $resolved
@@ -121,7 +145,7 @@ function Resolve-Clsid([string]$Clsid) {
         if (-not $path) { return New-Resolution 'NoCommand' "CLSID $Clsid ($server has no path)" }
         $r = Resolve-CommandLine $path
         # Inproc servers are often registered by bare DLL name relative to System32.
-        if ($r.Status -eq 'MissingTarget' -and $r.Target -notmatch '[\\/]') {
+        if ($r.Status -eq 'Unresolved') {
             $p = Join-Path $System32 $r.Target
             if (Test-File $p) { return New-Resolution 'OK' $p }
         }
@@ -153,16 +177,21 @@ function Initialize-PackageFamilies {
     $script:PackageFamilies = $set
 }
 
+# Packaged-app AUMIDs have the form <PackageFamilyName>!<AppId>.
+function Resolve-Aumid([string]$Aumid) {
+    Initialize-PackageFamilies
+    if ($script:PackageFamilies -is [bool]) { return New-Resolution 'Unverified' $Aumid }
+    $family = ($Aumid -split '!')[0]
+    if ($script:PackageFamilies.Contains($family)) { return New-Resolution 'OK' $Aumid }
+    New-Resolution 'PackageMissing' $Aumid
+}
+
 # Resolves a ProgID or Applications\<exe> key to whatever its default verb runs.
 function Resolve-ShellKey([Microsoft.Win32.RegistryKey]$Key) {
+    # Win32 apps also set AppUserModelID (e.g. "MSEdge", "Brave") for taskbar
+    # grouping; only a "Family!App" value identifies a packaged app.
     $aumid = Get-RegValue $Key 'Application' 'AppUserModelID'
-    if ($aumid) {
-        Initialize-PackageFamilies
-        $family = ($aumid -split '!')[0]
-        if ($script:PackageFamilies -is [bool]) { return New-Resolution 'Unverified' $aumid }
-        if ($script:PackageFamilies.Contains($family)) { return New-Resolution 'OK' $aumid }
-        return New-Resolution 'PackageMissing' $aumid
-    }
+    if ($aumid -and $aumid.Contains('!')) { return Resolve-Aumid $aumid }
 
     $shell = $Key.OpenSubKey('shell')
     if (-not $shell) { return New-Resolution 'NoCommand' $null }
@@ -200,7 +229,18 @@ function Resolve-Application([string]$ExeName, [Microsoft.Win32.RegistryKey]$Roo
         finally { $k.Dispose() }
     }
     $p = Resolve-BareExe $ExeName
-    if ($p) { New-Resolution 'OK' $p } else { New-Resolution 'MissingTarget' $ExeName }
+    if ($p) { New-Resolution 'OK' $p } else { New-Resolution 'Unresolved' $ExeName }
+}
+
+# FileExts\OpenWithList values hold exe names on older Windows; current builds
+# also write packaged-app AUMIDs and ProgIDs (incl. Microsoft.AutoGenerated.{GUID}).
+function Resolve-OpenWithListEntry([string]$Name) {
+    if ($Name.Contains('!')) { return Resolve-Aumid $Name }
+    if ($Name -match '\.exe$' -or $HKCR.OpenSubKey("Applications\$Name")) { return Resolve-Application $Name }
+    $k = $HKCR.OpenSubKey($Name)
+    if ($k) { $k.Dispose(); return Resolve-ProgId $Name }
+    if (-not $Name.Contains('.')) { return New-Resolution 'Malformed' $Name }
+    New-Resolution 'ProgIdMissing' $Name
 }
 
 $ProgIdCache = @{}
@@ -239,6 +279,12 @@ foreach ($hiveName in $Hives.Keys) {
         $apps = $classes.OpenSubKey('Applications')
         if ($apps) {
             foreach ($exe in $apps.GetSubKeyNames()) {
+                if (-not $IncludeHidden) {
+                    $appKey = $apps.OpenSubKey($exe)
+                    $hidden = $appKey -and ($appKey.GetValueNames() -contains 'NoOpenWith')
+                    if ($appKey) { $appKey.Dispose() }
+                    if ($hidden) { continue }
+                }
                 $r = Resolve-Application $exe $root 'Software\Classes\'
                 Out-Result $r 'Applications' '' $exe "$hiveName\Software\Classes\Applications\$exe"
             }
@@ -277,9 +323,9 @@ if ($fileExts) {
             $k = $fileExts.OpenSubKey("$ext\OpenWithList")
             if ($k) {
                 foreach ($name in $k.GetValueNames() | Where-Object { $_ -and $_ -ne 'MRUList' }) {
-                    $exe = [string]$k.GetValue($name)
-                    if ($exe) {
-                        Out-Result (Resolve-Application $exe) 'FileExts OpenWithList' $ext $exe "$base\OpenWithList [$name]"
+                    $entry = [string]$k.GetValue($name)
+                    if ($entry) {
+                        Out-Result (Resolve-OpenWithListEntry $entry) 'FileExts OpenWithList' $ext $entry "$base\OpenWithList [$name]"
                     }
                 }
                 $k.Dispose()
