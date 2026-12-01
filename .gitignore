@@ -1,0 +1,14 @@
+# This repo is linked as Documents\PowerShell, which is also where PowerShell
+# puts things it installs for the current user. Keep those out of git.
+
+# Install-Module / Install-PSResource: Modules\<Name>\<Version>\
+/Modules/*/[0-9]*.[0-9]*/
+
+# Install-Script
+/Scripts/
+
+# Update-Help -Scope CurrentUser
+/Help/
+
+# Backups written by Remove-BrokenOpenWith when run from here
+OpenWithBackup-*/

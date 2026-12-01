@@ -30,5 +30,3 @@ function Disable-CustomInkingTypingPersonalization {
     if (-not (Test-Path $path4)) { New-Item -Path $path4 -Force | Out-Null }
     Set-ItemProperty -Path $path4 -Name 'HarvestContacts' -Value 0 -Type DWord
 }
-
-Export-ModuleMember -Function Disable-CustomInkingTypingPersonalization

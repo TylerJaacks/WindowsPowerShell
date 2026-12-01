@@ -26,5 +26,3 @@ function Set-ContinuousInnovationOptIn {
 
     Set-ItemProperty -Path $registryPath -Name $propertyName -Value $propertyValue -Type DWord
 }
-
-Export-ModuleMember -Function Set-ContinuousInnovationOptIn
